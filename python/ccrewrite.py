@@ -82,6 +82,7 @@ import functools
 import json
 import re
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -676,7 +677,7 @@ def rival_installs(chosen: Path) -> list[Path]:
             entries = load_settings(path).get("hooks", {}).get(EVENT, [])
         except (OSError, json.JSONDecodeError):
             continue
-        if any(is_ours(entry) for entry in entries):
+        if any(is_ours(hook) for group in entries for hook in hooks_of(group)):
             found.append(path)
     return found
 
@@ -695,14 +696,39 @@ def save_settings(path: Path, settings: dict) -> None:
     path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
 
 
-def is_ours(entry: dict) -> bool:
-    hooks = entry.get("hooks", []) if isinstance(entry, dict) else []
-    return any(HOOK_NAME in str(h.get("command", "")) for h in hooks)
+def is_ours(hook: object) -> bool:
+    """Tell whether one hook runs this script, wherever its copy is installed.
+
+    A command that only mentions the file, or runs one with a longer name,
+    belongs to somebody else.
+    """
+    command = hook.get("command") if isinstance(hook, dict) else None
+    if not isinstance(command, str):
+        return False
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return False
+    return any(
+        Path(word).name == HOOK_NAME and following == "hook"
+        for word, following in zip(words, words[1:])
+    )
+
+
+def hooks_of(group: object) -> list:
+    return group.get("hooks", []) if isinstance(group, dict) else []
 
 
 def strip_ours(settings: dict) -> list:
-    matchers = settings.get("hooks", {}).get(EVENT, [])
-    return [entry for entry in matchers if not is_ours(entry)]
+    """Every group without our hook. A group goes only when nothing else is in it."""
+    kept = []
+    for group in settings.get("hooks", {}).get(EVENT, []):
+        others = [hook for hook in hooks_of(group) if not is_ours(hook)]
+        if len(others) == len(hooks_of(group)):
+            kept.append(group)
+        elif others:
+            kept.append({**group, "hooks": others})
+    return kept
 
 
 def copy_self(target: Path) -> None:
