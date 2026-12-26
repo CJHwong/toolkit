@@ -52,7 +52,7 @@ HOW IT WORKS:
        a. Launches Firefox and injects browser cookies
        b. Navigates to the file and triggers video playback
        c. Intercepts videoplayback CDN URLs (self-authenticating with signed tokens)
-       d. Downloads streams via httpx with sequential range requests
+       d. Downloads signed HTTPS streams without forwarding browser cookies
     3. If yt-dlp fails on a non-Google Drive URL, reports the error and exits.
 
 REQUIREMENTS:
@@ -75,6 +75,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -103,7 +104,8 @@ ITAG_MAP: dict[int, dict[str, str | int]] = {
 
 def is_google_drive_url(url: str) -> bool:
     """Check if a URL points to Google Drive."""
-    return "drive.google.com" in url or "docs.google.com" in url
+    parsed = urlparse(url)
+    return parsed.scheme == "https" and parsed.hostname in {"drive.google.com", "docs.google.com"}
 
 
 def try_ytdlp(
@@ -237,15 +239,17 @@ def extract_cookies(browser: str, verbose: bool = False) -> list[dict]:
         domain = cookie.domain
         if not domain:
             continue
-        if not any(
-            d in domain for d in [".google.com", "google.com", ".googleapis.com"]
-        ):
+        host = domain.removeprefix(".").lower()
+        if not any(host == base or host.endswith("." + base) for base in ("google.com", "googleapis.com")):
+            continue
+        if cookie.is_expired():
             continue
         pw_cookies.append({
             "name": cookie.name,
             "value": cookie.value,
             "domain": domain,
             "path": cookie.path or "/",
+            **({"expires": cookie.expires} if cookie.expires is not None else {}),
             "secure": bool(cookie.secure),
             "httpOnly": bool(cookie.has_nonstandard_attr("HttpOnly")),
         })
@@ -307,10 +311,10 @@ def capture_streams(
     headless: bool = True,
     timeout: int = 30,
     verbose: bool = False,
-) -> tuple[list[dict], str | None, list[dict]]:
+) -> tuple[list[dict], str | None]:
     """Launch Playwright, navigate to Drive URL, and capture videoplayback URLs.
 
-    Returns (streams, title, browser_cookies).
+    Return signed streams and title. Browser cookies stay in the browser.
     """
     streams: list[dict] = []
     seen_itags: set[int] = set()
@@ -319,7 +323,7 @@ def capture_streams(
     def on_response(response):
         nonlocal title
         url_str = response.url
-        if "videoplayback?" not in url_str:
+        if "videoplayback?" not in url_str or not is_media_url(httpx.URL(url_str)):
             return
         info = parse_stream_info(url_str)
         if info and info["itag"] not in seen_itags:
@@ -426,20 +430,41 @@ def capture_streams(
 
         log(f"Captured {len(streams)} unique stream(s) total", verbose)
 
-        browser_cookies = context.cookies()
         browser.close()
 
-    return streams, title, browser_cookies
+    return streams, title
 
 
-def build_cookie_header(browser_cookies: list[dict]) -> str:
-    """Build a Cookie header string from Playwright browser cookies."""
-    parts = []
-    for c in browser_cookies:
-        domain = c.get("domain", "")
-        if any(d in domain for d in [".google.com", "google.com", ".googleapis.com"]):
-            parts.append(f"{c['name']}={c['value']}")
-    return "; ".join(parts)
+def is_media_url(url: httpx.URL) -> bool:
+    """Accept only the HTTPS media origins used for Drive playback."""
+    return (
+        url.scheme == "https"
+        and url.port in (None, 443)
+        and not url.userinfo
+        and (
+            url.host in {"drive.google.com", "drive.usercontent.google.com", "googlevideo.com"}
+            or url.host.endswith(".googlevideo.com")
+        )
+    )
+
+
+def check_media_request(request: httpx.Request) -> None:
+    # httpx runs request hooks for every redirect as well as the initial URL.
+    if not is_media_url(request.url) or "authorization" in request.headers:
+        raise click.ClickException("Unexpected media destination. Download stopped.")
+    # Signed playback URLs do not need browser credentials. Also discard
+    # cookies HTTPX may have received on a previous range or redirect.
+    request.headers.pop("cookie", None)
+
+
+@contextmanager
+def staged_download(output_path: Path):
+    """Replace the user's file only after all ranges have been verified."""
+    with tempfile.TemporaryDirectory(dir=output_path.parent, prefix=".download-") as folder:
+        staged = Path(folder) / "media"
+        with staged.open("wb") as output:
+            yield output
+        staged.replace(output_path)
 
 
 def strip_range_params(url: str) -> str:
@@ -464,7 +489,6 @@ def strip_range_params(url: str) -> str:
 def download_stream(
     stream: dict,
     output_path: Path,
-    browser_cookies: list[dict] | None = None,
     verbose: bool = False,
 ):
     """Download a video stream using HTTP Range headers in 2 MB chunks.
@@ -484,8 +508,6 @@ def download_stream(
             "Gecko/20100101 Firefox/137.0"
         ),
     }
-    if browser_cookies:
-        headers["Cookie"] = build_cookie_header(browser_cookies)
 
     if total_bytes:
         total_mb = total_bytes / (1024 * 1024)
@@ -496,9 +518,10 @@ def download_stream(
 
     with httpx.Client(
         follow_redirects=True,
+        event_hooks={"request": [check_media_request]},
         timeout=httpx.Timeout(connect=30.0, read=60.0, write=30.0, pool=30.0),
     ) as client:
-        with open(output_path, "wb") as f:
+        with staged_download(output_path) as f:
             while True:
                 start = downloaded
                 end = start + chunk_size - 1
@@ -515,12 +538,23 @@ def download_stream(
                         "  Try a different browser with:  -b chrome\n"
                         "  Accepted browsers: firefox, chrome, chromium, brave, edge, opera, vivaldi"
                     )
-                if resp.status_code not in (200, 206):
-                    resp.raise_for_status()
-
                 data = resp.content
                 if not data:
-                    break
+                    raise click.ClickException("Unexpected end of media stream.")
+                if resp.status_code == 206:
+                    match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", resp.headers.get("Content-Range", ""))
+                    if not match:
+                        raise click.ClickException("Missing or invalid media range.")
+                    first, last, size = map(int, match.groups())
+                    if (first != start or last != first + len(data) - 1 or last > end
+                            or last >= size or (total_bytes is not None and size != total_bytes)):
+                        raise click.ClickException("Inconsistent media range or size.")
+                    total_bytes = size
+                elif resp.status_code == 200 and start == 0:
+                    if total_bytes is not None and len(data) != total_bytes:
+                        raise click.ClickException("Incomplete media response.")
+                else:
+                    raise click.ClickException(f"Unexpected HTTP {resp.status_code} for media range.")
 
                 f.write(data)
                 downloaded += len(data)
@@ -537,8 +571,6 @@ def download_stream(
                 if resp.status_code == 200:
                     break  # Server sent full file
                 if total_bytes and downloaded >= total_bytes:
-                    break
-                if len(data) < (end - start + 1):
                     break
 
     if sys.stdout.isatty():
@@ -704,7 +736,7 @@ def cli(
     # Capture streams via Playwright
     click.echo("Launching browser to capture video streams...")
     try:
-        streams, title, browser_cookies = capture_streams(
+        streams, title = capture_streams(
             canonical_url, cookies, headless=headless,
             timeout=timeout, verbose=verbose,
         )
@@ -748,7 +780,7 @@ def cli(
 
         output_path = Path(output)
         click.echo("Downloading audio...")
-        download_stream(selected_audio, output_path, browser_cookies, verbose)
+        download_stream(selected_audio, output_path, verbose=verbose)
         click.echo(f"Saved: {output_path}")
         return
 
@@ -770,8 +802,8 @@ def cli(
 
     output_path = Path(output)
 
-    # Download video (and audio if available), then mux
-    with tempfile.TemporaryDirectory() as tmp_dir:
+    # Keep the old destination until ffmpeg also finishes successfully.
+    with tempfile.TemporaryDirectory(dir=output_path.parent, prefix=".mux-") as tmp_dir:
         tmp = Path(tmp_dir)
 
         if selected_audio:
@@ -779,19 +811,20 @@ def cli(
             audio_tmp = tmp / "audio.m4a"
 
             click.echo(f"Downloading video ({selected_video['res']})...")
-            download_stream(selected_video, video_tmp, browser_cookies, verbose)
+            download_stream(selected_video, video_tmp, verbose=verbose)
 
             click.echo("Downloading audio...")
-            download_stream(selected_audio, audio_tmp, browser_cookies, verbose)
+            download_stream(selected_audio, audio_tmp, verbose=verbose)
 
             click.echo("Muxing video + audio...")
+            muxed = tmp / ("merged" + (output_path.suffix or ".mp4"))
             ffmpeg_cmd = [
                 "ffmpeg", "-y",
                 "-i", str(video_tmp),
                 "-i", str(audio_tmp),
                 "-c", "copy",
                 "-movflags", "+faststart",
-                str(output_path),
+                str(muxed),
             ]
             log(f"Running: {' '.join(ffmpeg_cmd)}", verbose)
             result = subprocess.run(
@@ -805,9 +838,12 @@ def cli(
                     f"ffmpeg muxing failed (exit {result.returncode}). "
                     "Is ffmpeg installed? (brew install ffmpeg)"
                 )
+            if not muxed.is_file() or not muxed.stat().st_size:
+                raise click.ClickException("No output from ffmpeg.")
+            muxed.replace(output_path)
         else:
             click.echo(f"Downloading video ({selected_video['res']})...")
-            download_stream(selected_video, output_path, browser_cookies, verbose)
+            download_stream(selected_video, output_path, verbose=verbose)
 
     click.echo(f"Saved: {output_path}")
 
